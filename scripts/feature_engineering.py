@@ -65,6 +65,7 @@ try:
         LABEL_STRONG_QUANTILE, LABEL_WEAK_QUANTILE,
         LABEL_STRONG_MIN_RET, LABEL_WEAK_MAX_RET,
         MOMENTUM_WINDOWS, APPLY_BEST_FACTORS_TA,
+        LABEL_BASIS, ADJUST_EX_RIGHTS, FIX_GROWTH_FEATURES,
     )
 except ImportError:
     LABEL_STRONG_QUANTILE = 0.80   # 強勢股 (label=2) 横截面百分位排名門櫛 (前 20%)
@@ -73,6 +74,9 @@ except ImportError:
     LABEL_WEAK_MAX_RET    = -0.02  # 絕對跌幅超過此值強制歸類弱勢 (大跌個股防線)
     MOMENTUM_WINDOWS      = [3, 10, 20]
     APPLY_BEST_FACTORS_TA = True
+    LABEL_BASIS           = "close"
+    ADJUST_EX_RIGHTS      = False
+    FIX_GROWTH_FEATURES   = False
 
 # ══════════════════════════════════════════════════════
 # 可由外部覆寫的全域參數 (預設值)
@@ -128,6 +132,9 @@ _TA_OVERRIDABLE_KEYS = (
 )
 # 由 config 提供、不受 best_factors 覆寫，但同樣需隨參數包傳入子行程
 _TA_FIXED_KEYS = ("MOMENTUM_WINDOWS", "FORECAST_DAYS")
+
+# 父行程以此暫存欄告知子行程要計算 T+1 開盤起算的報酬（子行程讀不到父行程的 setattr）
+LABEL_BASIS_COL = "_label_next_open"
 
 # 模組載入當下的預設值快照（早於任何 setattr），供 APPLY_BEST_FACTORS_TA=False 還原
 _TA_DEFAULTS = {k: globals()[k] for k in _TA_OVERRIDABLE_KEYS}
@@ -190,6 +197,43 @@ def _add_calendar_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _compute_ex_factor(df: pd.DataFrame) -> pd.Series:
+    """每列的除權息／減資調整係數＝參考價 ÷ 前一筆收盤；無事件為 1。df 須已依 stock_id, date 排序。
+
+    來源：FinMind 股利檔（現金＋股票股利）。除權息日若該股無資料列，順延至下一筆。
+    減資、分割不在股利檔內：TWSE 標記不比價（漲跌為 X）且跳動超過漲跌幅限制者，以當日開盤價近似參考價。
+    """
+    prev_close = df.groupby("stock_id")["close"].ffill().groupby(df["stock_id"]).shift()
+    cash = pd.Series(0.0, index=df.index)
+    stock = pd.Series(0.0, index=df.index)
+
+    for sid, g in df.groupby("stock_id"):
+        div = _read_csv(os.path.join(RAW_FINANCIAL_DIR, f"{sid}_dividend.csv"))
+        if div.empty:
+            continue
+        dates = g["date"].to_numpy()
+        for date_col, value_cols, target in (
+            ("CashExDividendTradingDate", ("CashEarningsDistribution", "CashStatutorySurplus"), cash),
+            ("StockExDividendTradingDate", ("StockEarningsDistribution", "StockStatutorySurplus"), stock),
+        ):
+            if date_col not in div.columns:
+                continue
+            ev = pd.DataFrame({"d": pd.to_datetime(div[date_col], errors="coerce"),
+                               "v": sum(_to_float(div[c]).fillna(0) for c in value_cols if c in div.columns)})
+            ev = ev[ev["d"].notna() & (ev["v"] > 0)].drop_duplicates()
+            for d, v in ev.itertuples(index=False):
+                i = dates.searchsorted(d.to_datetime64())
+                if 0 < i < len(dates):   # 資料起點以前或尚未發生的事件略過
+                    target.loc[g.index[i]] += v
+
+    fac = (prev_close - cash) / (1 + stock / 10) / prev_close
+    if "漲跌(+/-)" in df.columns:
+        no_compare = df["漲跌(+/-)"].astype(str).str.strip().str.upper().eq("X")
+        jump = no_compare & ((df["close"] / (prev_close * fac) - 1).abs() > 0.105)
+        fac = fac.where(~jump, df["open"] / prev_close)
+    return fac.where(fac > 0, 1.0).fillna(1.0)
+
+
 # ══════════════════════════════════════════════════════
 # A. 技術面特徵
 # ══════════════════════════════════════════════════════
@@ -215,6 +259,11 @@ def _compute_ta(g: pd.DataFrame, p: dict = None) -> pd.DataFrame:
     forecast_days    = p["FORECAST_DAYS"]
 
     c, h, l, v, o = g["close"], g["high"], g["low"], g["volume"], g["open"]
+    # 還原除權息（_cum_factor 由父行程在 ADJUST_EX_RIGHTS=True 時加入）：以累積係數往後還原，
+    # 不使用未來事件；帶價格單位的指標最後再乘回當日尺度，與原始收盤價可比。
+    cum = g["_cum_factor"] if "_cum_factor" in g.columns else None
+    if cum is not None:
+        c, h, l, o = c / cum, h / cum, l / cum, o / cum
 
     # 均線與乖離率 (由外部參數 MA_WINDOWS 控制)
     for w in ma_windows:
@@ -288,6 +337,15 @@ def _compute_ta(g: pd.DataFrame, p: dict = None) -> pd.DataFrame:
     # 標籤 (預測未來 N 天收益率)
     for d in forecast_days:
         g[f"next_ret_{d}"] = c.shift(-d) / c - 1
+        if LABEL_BASIS_COL in g.columns:   # T+1 開盤 → 第 d 日收盤（僅供產生標籤，存檔前移除）
+            g[f"_exec_ret_{d}"] = c.shift(-d) / o.shift(-1) - 1
+
+    if cum is not None:
+        price_level_cols = ([f"ma{w}" for w in ma_windows]
+                            + ["boll_mid", "boll_up", "boll_dn", "macd", "macd_sig", "macd_hist", f"atr{atr_period}"])
+        for col in price_level_cols:
+            g[col] = g[col] * cum
+        g["_adj_close"] = c
 
     return g
 
@@ -416,6 +474,20 @@ def _shift_finmind_date(d, rtype):
 # ══════════════════════════════════════════════════════
 # E. 基本面與估值 (FinMind)
 # ══════════════════════════════════════════════════════
+def _eps_growth(df_stmt: pd.DataFrame):
+    """逐季 EPS 成長率。分母取絕對值，去年同期為負時「虧轉盈」才會是正成長。"""
+    eps = df_stmt[df_stmt["type"] == "EPS"].drop_duplicates("date")
+    if eps.empty:
+        return None
+    q = pd.PeriodIndex(eps["date"], freq="Q")
+    s = pd.Series(_to_float(eps["value"]).values, index=q)
+    out = pd.DataFrame({"date": [_shift_finmind_date(d, "stmt") for d in eps["date"]]})
+    for name, lag in (("EPS_qoq", 1), ("EPS_yoy", 4)):
+        base = s[~s.index.duplicated(keep="last")].reindex(q - lag).values
+        out[name] = (s.values - base) / np.where(base == 0, np.nan, np.abs(base))
+    return out.dropna(subset=["date"]).drop_duplicates("date")
+
+
 def _load_finmind_fundamentals(stock_id: str, all_dates: pd.DatetimeIndex) -> pd.DataFrame:
     merge_dfs = []
 
@@ -425,13 +497,27 @@ def _load_finmind_fundamentals(stock_id: str, all_dates: pd.DatetimeIndex) -> pd
     if not df_rev.empty:
         df_rev["date"]    = pd.to_datetime(df_rev["date"]).apply(lambda x: _shift_finmind_date(x, "rev"))
         df_rev["revenue"] = _to_float(df_rev["revenue"])
-        merge_dfs.append(df_rev[["date", "revenue"]].drop_duplicates("date"))
+        rev_cols = ["date", "revenue"]
+        if FIX_GROWTH_FEATURES:
+            # 以營收年月對齊而非列位移，缺月時得到 NaN 而不是錯位比較
+            month = _to_float(df_rev["revenue_year"]) * 12 + _to_float(df_rev["revenue_month"])
+            by_month = pd.Series(df_rev["revenue"].values, index=month.values)
+            by_month = by_month[~by_month.index.duplicated(keep="last")]
+            for name, lag in (("Revenue_mom", 1), ("Revenue_yoy", 12)):
+                base = by_month.reindex(month.values - lag).values
+                df_rev[name] = np.where(base > 0, df_rev["revenue"].values / np.where(base > 0, base, 1) - 1, np.nan)
+            rev_cols += ["Revenue_mom", "Revenue_yoy"]
+        merge_dfs.append(df_rev[rev_cols].drop_duplicates("date"))
 
     # 2. 綜合損益表 (季報)
     stmt_path = os.path.join(RAW_FINANCIAL_DIR,f"{stock_id}_financial_stmt.csv")
     df_stmt = _read_csv(stmt_path)
     if not df_stmt.empty:
-        df_stmt["date"]  = pd.to_datetime(df_stmt["date"]).apply(lambda x: _shift_finmind_date(x, "stmt"))
+        df_stmt["date"]  = pd.to_datetime(df_stmt["date"])
+        eps_growth = _eps_growth(df_stmt) if FIX_GROWTH_FEATURES else None
+        if eps_growth is not None:
+            merge_dfs.append(eps_growth)
+        df_stmt["date"]  = df_stmt["date"].apply(lambda x: _shift_finmind_date(x, "stmt"))
         df_stmt = df_stmt.dropna(subset=["date"])
         df_stmt["value"] = _to_float(df_stmt["value"])
         piv = df_stmt.pivot_table(index="date", columns="type", values="value").reset_index()
@@ -611,10 +697,11 @@ def _transform_levels(g):
             g.drop(columns=[col], inplace=True)
             
     # 財報成長率 (ffill 後，252天約為 YoY, 21天約為 MoM, 63天約為 QoQ)
-    if "Revenue" in g.columns:
+    # FIX_GROWTH_FEATURES=True 時成長率已在 _load_finmind_fundamentals 依月／季算好
+    if "Revenue" in g.columns and "Revenue_yoy" not in g.columns:
         g["Revenue_mom"] = g["Revenue"].pct_change(21)
         g["Revenue_yoy"] = g["Revenue"].pct_change(252)
-    if "EPS" in g.columns:
+    if "EPS" in g.columns and "EPS_yoy" not in g.columns:
         g["EPS_qoq"] = g["EPS"].pct_change(63)
         g["EPS_yoy"] = g["EPS"].pct_change(252)
     return g
@@ -669,12 +756,22 @@ def process_all_history_features(start_date_obj: datetime.date, end_date_obj: da
           f"Boll={_p['BOLL_WINDOW']}/{_p['BOLL_STD_MULT']} VolMA={_p['VOL_MA_WINDOW']} "
           f"Chips={CHIPS_SUM_WINDOWS}"
           + ("" if APPLY_BEST_FACTORS_TA else "  [APPLY_BEST_FACTORS_TA=False → TA 用預設值]"))
+    df["ex_factor"] = _compute_ex_factor(df)
+    if ADJUST_EX_RIGHTS:
+        df["_cum_factor"] = df.groupby("stock_id")["ex_factor"].cumprod()
+    if LABEL_BASIS == "next_open":
+        df[LABEL_BASIS_COL] = True
+    elif LABEL_BASIS != "close":
+        raise ValueError(f"config.LABEL_BASIS 不支援: {LABEL_BASIS}")
+    print(f"  [還原除權息] {'啟用' if ADJUST_EX_RIGHTS else '停用'}（事件 {int((df['ex_factor'] != 1).sum())} 筆） | "
+          f"成長率修正={FIX_GROWTH_FEATURES} | 標籤起算={LABEL_BASIS}")
     df = apply_parallel(df.groupby("stock_id"), partial(_compute_ta, p=_p))
     df = df.sort_values(["stock_id", "date"]).reset_index(drop=True)
+    ret_close = "_adj_close" if ADJUST_EX_RIGHTS else "close"   # 報酬類特徵的價格來源
     
     print("  計算相對大盤強弱指標 (Cross-Sectional RS) 與總體市場/板塊特徵 (方案 B)...")
     # 算出個股日漲跌幅
-    df["close_pct"] = df.groupby("stock_id")["close"].pct_change()
+    df["close_pct"] = df.groupby("stock_id")[ret_close].pct_change()
     
     # 1. 計算總體市場特徵 (市場日均報酬、市場日上漲比例)
     market_stats = df.groupby("date").agg(
@@ -696,14 +793,14 @@ def process_all_history_features(start_date_obj: datetime.date, end_date_obj: da
     df["RS_1d"] = df["close_pct"] - df["market_mean_pct"]
     
     # 5日相對大盤強弱 (RS_5d)
-    df["close_pct_5d"] = df.groupby("stock_id")["close"].pct_change(periods=5)
+    df["close_pct_5d"] = df.groupby("stock_id")[ret_close].pct_change(periods=5)
     df["RS_5d"] = df["close_pct_5d"] - df.groupby("date")["close_pct_5d"].transform("mean")
 
     # 多週期相對大盤強弱 (RS_{w}d)
     _mom_tmp_cols = []
     for w in MOMENTUM_WINDOWS:
         tmp_col = f"_close_pct_{w}d"
-        df[tmp_col] = df.groupby("stock_id")["close"].pct_change(periods=w)
+        df[tmp_col] = df.groupby("stock_id")[ret_close].pct_change(periods=w)
         df[f"RS_{w}d"] = df[tmp_col] - df.groupby("date")[tmp_col].transform("mean")
         _mom_tmp_cols.append(tmp_col)
     df = df.drop(columns=_mom_tmp_cols)
@@ -795,7 +892,7 @@ def process_all_history_features(start_date_obj: datetime.date, end_date_obj: da
     # Step 6: 產生每日橫截面排序標籤 (Quantile Ranking Label) - 方案 C: 混合絕對與相對標籤
     print("  計算每日橫截面排序標籤 (Quantile Label)... (方案 C)")
     for d in FORECAST_DAYS:
-        ret_col = f"next_ret_{d}"
+        ret_col = f"_exec_ret_{d}" if LABEL_BASIS == "next_open" else f"next_ret_{d}"
         if ret_col in df.columns:
             # 每天在橫截面上針對未來的真實報酬做百分位排序
             rank = df.groupby("date")[ret_col].rank(pct=True)
@@ -812,6 +909,9 @@ def process_all_history_features(start_date_obj: datetime.date, end_date_obj: da
             
             # 處理原本 ret 為 NaN 的地方，讓 label 也保持 NaN
             df.loc[df[ret_col].isna(), f"label_{d}"] = np.nan
+
+    # 暫存欄含未來報酬，存檔前必須移除，否則會被當成特徵
+    df = df.drop(columns=[c for c in df.columns if c in ("_cum_factor", "_adj_close", LABEL_BASIS_COL) or c.startswith("_exec_ret_")])
 
     # 剔除標籤缺失的最後 N 天
     label_cols = [f"next_ret_{d}" for d in FORECAST_DAYS if f"next_ret_{d}" in df.columns]
@@ -935,7 +1035,7 @@ if __name__ == "__main__":
                     print(f"  [提示] 自動對齊交易日: {bt_date.date()}")
 
                 lbl_cols = [f"next_ret_{d}" for d in FORECAST_DAYS]
-                ign_cols = ["stock_id", "date"] + lbl_cols
+                ign_cols = ["stock_id", "date", "ex_factor"] + lbl_cols + [f"label_{d}" for d in FORECAST_DAYS]
                 num_cols = df_all.select_dtypes(include=[np.number, bool]).columns
                 feat_cols = [c for c in num_cols if c not in ign_cols]
 

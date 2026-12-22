@@ -517,6 +517,7 @@ def main(target_date_str=None):
         d3 = row["Day3_net"]
         close_p = row["close"]
         reasons = []
+        hold_factor = 1.0   # 買入日之後的除權息累積係數（需填買入日）
 
         # 解析此筆的買入日期（第 5 欄）→ 對齊交易日、算持股天數。未填則 held_days=None
         _bd_raw = lot.get("buy_date")
@@ -534,6 +535,13 @@ def main(target_date_str=None):
             except Exception:
                 held_days = None
 
+        # 除權息調整：成本、鎖定停損價、歷史高點換算到今日價格基準，避免把除息跳空當成虧損（同 trading_sim）
+        if buy_ts_aligned is not None and "ex_factor" in df.columns:
+            _ex_hist = df[(df["stock_id"] == sid) & (df["date"] > buy_ts_aligned) & (df["date"] <= latest_date)].sort_values("date")
+            hold_factor = float(_ex_hist["ex_factor"].fillna(1.0).prod())
+            if cost:
+                cost = cost * hold_factor
+
         # D3 轉弱：有買入日 → 須滿 MIN_HOLD_DAYS 才建議賣（對齊 trading_sim）；未填 → 維持原本無視天數
         if d3 < _exit_sell_thr and (held_days is None or held_days >= _exit_min_hold):
             _hold_note = f"，明日持股滿{held_days}天" if held_days is not None else ""
@@ -543,7 +551,11 @@ def main(target_date_str=None):
         if held_days is not None and held_days >= _exit_min_hold and cost and cost > 0 and buy_ts_aligned is not None:
             actual_cost = cost * (1 + FEE_RATE)
             _hist = df[(df["stock_id"] == sid) & (df["date"] >= buy_ts_aligned) & (df["date"] <= latest_date)]
-            _max_close = float(_hist["close"].max()) if not _hist.empty else close_p
+            _hist_close = _hist.sort_values("date")["close"]
+            if "ex_factor" in _hist.columns and not _hist.empty:
+                _cum = _hist.sort_values("date")["ex_factor"].fillna(1.0).cumprod()
+                _hist_close = _hist_close * (_cum.iloc[-1] / _cum)
+            _max_close = float(_hist_close.max()) if not _hist.empty else close_p
             if _max_close >= actual_cost * (1.0 + _exit_ts_act / 100.0):
                 _ts_line = _max_close * (1.0 + _exit_ts_pull / 100.0)
                 if close_p <= _ts_line:
@@ -551,6 +563,8 @@ def main(target_date_str=None):
 
         # 停損（不受持股天數限制，與 trading_sim 一致），採此筆自己的鎖定停損價／成本
         stored_stop = lot.get("stop_price")
+        if stored_stop:
+            stored_stop = stored_stop * hold_factor
         pnl_pct = 0.0
         if cost and cost > 0:
             actual_cost = cost * (1 + FEE_RATE)
@@ -564,7 +578,7 @@ def main(target_date_str=None):
                 _lock_stop = round_to_tick(cost * (1 + FEE_RATE) * (1 + _lock_pct / 100.0))
                 if _lock_stop > 0 and stored_stop < _lock_stop:
                     stop_corrections.append(
-                        f"     [上修] {sid:<5} {stock_names.get(sid, ''):<5} 第4欄 {stored_stop:.2f} -> {_lock_stop:.2f} (買入日鎖定 ATR 停損 {_lock_pct:+.1f}%)"
+                        f"     [上修] {sid:<5} {stock_names.get(sid, ''):<5} 第4欄 {lot['stop_price']:.2f} -> {round_to_tick(_lock_stop / hold_factor):.2f} (買入日鎖定 ATR 停損 {_lock_pct:+.1f}%)"
                     )
                     stored_stop = _lock_stop
         if stored_stop and stored_stop > 0:
@@ -580,7 +594,7 @@ def main(target_date_str=None):
         if reasons:
             _lot_tag = []
             if cost and cost > 0:
-                _lot_tag.append(f"成本{cost:.2f}")
+                _lot_tag.append(f"成本{lot['cost']:.2f}")
             if _bd_raw:
                 _lot_tag.append(f"買入{_bd_raw}")
             sells_list.append({

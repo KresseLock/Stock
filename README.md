@@ -1002,6 +1002,9 @@ python tests/test_pipeline.py
 | `LABEL_WEAK_QUANTILE` | `0.20` (後 20%) | 弱勢股橫截面相對排名分位數門檻 |
 | `LABEL_STRONG_MIN_RET` | `0.0%` (0.00) | 強勢股 (Class 2) 絕對報酬率必須大於此值，否則歸為中性 (大崩盤防線) |
 | `LABEL_WEAK_MAX_RET` | `-2.0%` (-0.02) | 跌幅大於此值強制歸類為弱勢股 (Class 0) |
+| `LABEL_BASIS` | `"close"` | 標籤報酬起算點。`"close"`＝訊號日收盤；`"next_open"`＝T+1 開盤（實際可成交） |
+| `ADJUST_EX_RIGHTS` | `False` | 技術指標、大盤／板塊報酬與標籤是否改用還原除權息價格 |
+| `FIX_GROWTH_FEATURES` | `False` | 營收成長改用月營收、EPS 成長逐季計算且分母取絕對值。**以上三者須與 `models/` 成對切換並重訓、通過把關** |
 
 ### 5. 智慧限價掛單 (限價搓合機制) 參數
 | 參數 | 預設值 | 說明 |
@@ -1012,6 +1015,7 @@ python tests/test_pipeline.py
 | `ORDER_MARKUP_MID_PCT` | `+2.0%` | 中溢價幅度比例 |
 | `ORDER_MARKUP_LOW_PCT` | `+1.5%` | 標準買入加價限價幅度比例 |
 | `FILL_REQUIRE_TRADE_THROUGH` | `False` | 回測盤中成交判定。`False`＝當日最低價 ≤ 限價即成交；`True`＝須穿價（最低價 < 限價，即低至少一個 tick），只碰到限價視為排不到隊。開盤價 ≤ 限價的開盤成交不受影響 |
+| `SIM_EXECUTABLE_ORDERS` | `True` | 回測掛單可執行性。`True`＝每日只替開盤前的空位掛單（同 `inference.py` 的 [優先買進]），沒成交就空著，盤中停損釋出的檔位當日不重用；`False`＝舊行為（沿排名往下試到成交），僅供重現舊結論 |
 
 ---
 

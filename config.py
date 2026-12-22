@@ -159,6 +159,11 @@ ORDER_MARKUP_PCT = -2.0      # 預設掛單溢價 (%)，負數 = 折價逢低買
 #   ⚠️ 尚未正式採用（tests/test_trade_through_deploy_gate.py 把關未通過）。
 #      已列入 run_workflow_experiment.py 的 OPT_SIGNATURE_CONFIG_KEYS，改值會使風控優化 checkpoint 失效。
 FILL_REQUIRE_TRADE_THROUGH = False
+# 回測掛單的可執行性（trading_sim.py 撮合用）
+#   True  → 每日只替「開盤前就空著的檔位」掛單：取達門檻排名前 N 檔（N=空位數，同 inference.py 的 [優先買進]），
+#           沒成交就空著；盤中停損釋出的檔位與資金當日不得回頭用於買進，當日賣出的股票當日不買回。
+#   False → 舊行為：沿整份排名往下試到有成交為止（等於事後挑選成交單），僅供重現 2026-12-22 以前的回測結論。
+SIM_EXECUTABLE_ORDERS = True
 
 # ★ 交易摩擦成本唯一定義處 ★ 全系統手續費以此為準（trading_sim.py 買賣兩端皆引用）。
 #   未來若券商手續費調降／談到折讓（如 6 折），只改這一行即可，無須動任何腳本。
@@ -412,7 +417,8 @@ DECAY_LAMBDA_GRID    = [0.0, 0.001, 0.002, 0.003, 0.005]  # optimize_factors.py 
 # 2026-05-29 起才有，訓練期 100% 缺值、三支模型 split 皆為 0。排除它們對現行模型是 no-op
 # （2026-09-11 實測預測逐值相同），但可防止 BACKTEST_DATE 後移時變成「只有近期有值」的
 # 年代標記（與已移除的 credit_limit 同型）。爬蟲照常累積；歷史夠涵蓋訓練集再考慮移出並走把關。
-EXCLUDE_FEATURES = ["atr_pct", "big_holder_pct", "small_holder_pct", "holder_hhi"]
+# ex_factor 是除權息調整係數，只供 trading_sim / inference 調整持倉成本，不是預測特徵。
+EXCLUDE_FEATURES = ["atr_pct", "big_holder_pct", "small_holder_pct", "holder_hhi", "ex_factor"]
 
 # 動能特徵週期：同時計算 ret{w}（多週期報酬率）與 RS_{w}d（相對大盤強弱）
 # 修改後需重跑 auto_pipeline.py -s f 重建 parquet，再重新訓練
@@ -425,6 +431,20 @@ LABEL_STRONG_QUANTILE = 0.80   # 強勢股 (label=2)：橫截面前 20% 排名�
 LABEL_WEAK_QUANTILE   = 0.20   # 弱勢股 (label=0)：橫截面後 20% 排名門檻
 LABEL_STRONG_MIN_RET  = 0.00   # 強勢股絕對報酬必須 > 此值（崩盤日防線，Class 2 不得負報酬）
 LABEL_WEAK_MAX_RET    = -0.02  # 跌幅超過此值強制歸弱勢（Class 0 大跌防線）
+
+
+# 標籤的報酬起算點：
+#   "close"     → 訊號日收盤 → 第 N 日收盤（含隔夜跳空；系統 T+1 才進場，這段吃不到）
+#   "next_open" → T+1 開盤 → 第 N 日收盤（實際可成交的區間）
+# 只影響 label_*；next_ret_* 一律維持收盤到收盤，供診斷工具使用。
+LABEL_BASIS = "close"
+
+# ── 8.1 特徵修正開關 ──────────────────────────────────────────────
+# *** feature_engineering.py、optimize_factors.py 使用 ***
+# ⚠️ 這兩個開關與 LABEL_BASIS 會改變特徵／標籤的定義，必須與 models/ 內的模型成對切換：
+#    開啟後須重建特徵並重訓，且候選模型通過把關才可留用（CLAUDE.md §4.5 #9）。
+ADJUST_EX_RIGHTS    = False  # True = 技術指標、大盤／板塊報酬與標籤改用還原除權息的價格
+FIX_GROWTH_FEATURES = False  # True = Revenue_mom/yoy 改用月營收、EPS_qoq/yoy 逐季計算且分母取絕對值
 
 
 # ── 9. 交易回測 CLI 預設值 ─────────────────────────────────────────

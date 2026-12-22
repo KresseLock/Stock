@@ -224,7 +224,7 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
             BUY_THRESHOLD, SELL_THRESHOLD, STOP_LOSS_PCT, MAX_POSITIONS,
             FEE_RATE, TAX_RATE, MKT_PANIC_MA5, MKT_PANIC_BREADTH,
             TS_ACTIVATION_PCT, TS_PULLBACK_PCT, MIN_HOLD_DAYS, ORDER_MARKUP_PCT,
-            FILL_REQUIRE_TRADE_THROUGH,
+            FILL_REQUIRE_TRADE_THROUGH, SIM_EXECUTABLE_ORDERS,
             REGIME_ADAPTIVE_ENABLED, REGIME_BUY_THRESHOLD, REGIME_MAX_POSITIONS,
             ATR_STOP_ENABLED, ATR_STOP_MULTIPLIER, ATR_STOP_FLOOR_PCT, ATR_STOP_CEILING_PCT,
             MOMENTUM_BULL_CONFIRM_DAYS, LOT_SIZE, ODD_LOT_ENABLED,
@@ -244,6 +244,7 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
         MIN_HOLD_DAYS     = 1
         ORDER_MARKUP_PCT  = None
         FILL_REQUIRE_TRADE_THROUGH = False
+        SIM_EXECUTABLE_ORDERS = True
         REGIME_ADAPTIVE_ENABLED = False
         REGIME_BUY_THRESHOLD = {}
         REGIME_MAX_POSITIONS = {}
@@ -343,6 +344,16 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
         today_data = df_sim[df_sim['date'] == today].drop_duplicates(subset=['stock_id']).set_index('stock_id')
         prev_data = df_sim[df_sim['date'] == prev_day].drop_duplicates(subset=['stock_id']).set_index('stock_id')
         
+        # 除權息／減資：持倉以參考價等比調整（股利視同再投入），成本、停損與移動止盈基準同步，
+        # 避免把除息跳空當成虧損。舊特徵檔沒有 ex_factor 欄時不調整。
+        if 'ex_factor' in today_data.columns:
+            for sid, pos in positions.items():
+                _f = today_data['ex_factor'].get(sid, 1.0)
+                if pd.notna(_f) and _f > 0 and _f != 1.0:
+                    pos['shares'] /= _f
+                    for _k in ('buy_price', 'max_close_price', 'current_price'):
+                        pos[_k] *= _f
+
         # 獲取今日市況
         regime = "Sideways"
         if not today_data.empty and 'regime' in today_data.columns:
@@ -454,7 +465,8 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
                     # 我們在 T 日收盤發現跌破止盈點，則在今日 (T+1) 執行賣出
                     # 這裡為了簡化，在昨天的收盤價跌破昨日高點回撤線時，今天開盤直接賣
                     # 使用 pos['current_price'] 作為安全 fallback，避免 close_prev 未定義的 NameError
-                    prev_close = prev_data.loc[sid, 'close'] if 'close' in prev_data.columns else pos.get('current_price', 0)
+                    # current_price＝昨日收盤（已隨除權息調整，與 max_close_price 同基準）
+                    prev_close = pos.get('current_price', 0)
                     if not pd.isna(prev_close) and prev_close > 0 and prev_close <= trailing_stop_price:
                         triggered_trailing_stop = True
                 
@@ -474,6 +486,8 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
                         sells_today.append((sid, open_T1, f"觸發移動止盈(高點 {pos['max_close_price']:.2f} 回撤{abs(eff_ts_pull)}%)"))
 
         today_sells_amount = 0
+        intraday_stop_count = 0      # 盤中停損檔數：開盤掛單時這些檔位與資金都還沒釋出
+        intraday_stop_proceeds = 0.0
         for sid, sell_price, reason in sells_today:
             pos = positions.pop(sid)
             gross = pos['shares'] * sell_price
@@ -484,6 +498,9 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
             # 賣出當天即刻釋出可用資金 (購買力)
             available_cash += net_proceeds
             today_sells_amount += net_proceeds
+            if reason.startswith("觸發停損(盤中"):
+                intraday_stop_count += 1
+                intraday_stop_proceeds += net_proceeds
 
             profit = net_proceeds - (pos['shares'] * pos['buy_price'] * (1 + FEE_RATE))
             profit_pct = profit / (pos['shares'] * pos['buy_price'] * (1 + FEE_RATE)) * 100
@@ -525,6 +542,18 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
 
         buy_candidates = buy_candidates.sort_values('_sort_score', ascending=False)
         
+        # 可執行掛單（config.SIM_EXECUTABLE_ORDERS）：只替開盤前就空著的檔位掛單，沒成交就空著，
+        # 不可事後沿排名往下找成交的標的；當日賣出的股票不買回（與 inference.py 一致）。
+        if SIM_EXECUTABLE_ORDERS:
+            open_slots = max(0, eff_max_positions - len(positions) - intraday_stop_count)
+            sold_today = {s[0] for s in sells_today}
+            buy_candidates = buy_candidates[
+                (buy_candidates['Day1_net'] >= current_buy_threshold) & (~buy_candidates.index.isin(sold_today))
+            ].head(open_slots)
+            locked_slots, locked_cash = intraday_stop_count, intraday_stop_proceeds
+        else:
+            locked_slots, locked_cash = 0, 0.0
+
         today_buys_amount = 0
         for sid in buy_candidates.index:
             if len(positions) >= eff_max_positions:
@@ -582,9 +611,9 @@ def run_simulation(start_date, end_date, initial_capital, max_positions,
             
             # 動態分配剩餘資金：以「基準」MAX_POSITIONS 為分母，使單檔權重維持 ~1/MAX_POSITIONS。
             # 故 regime 降檔數（eff_max_positions）時是讓資金「閒置」以降總曝險，而非把同筆資金集中到更少更大的部位。
-            available_slots = max(1, max_positions - len(positions))
-            target_investment = available_cash / available_slots
-            invest_amount = min(target_investment, available_cash)
+            available_slots = max(1, max_positions - len(positions) - locked_slots)
+            usable_cash = available_cash - locked_cash
+            invest_amount = usable_cash / available_slots
             if invest_amount < 1000:
                 continue
                 

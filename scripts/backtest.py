@@ -37,7 +37,7 @@ try:
         TRAIN_N_JOBS,
         LGBM_N_ESTIMATORS, LGBM_LEARNING_RATE, LGBM_MAX_DEPTH, LGBM_NUM_LEAVES,
         LGBM_SUBSAMPLE, LGBM_COLSAMPLE, LGBM_BT_EARLY_STOPPING,
-        SAMPLE_WEIGHT_DROP_THRESHOLD, SAMPLE_WEIGHT_PENALTY,
+        SAMPLE_WEIGHT_DROP_THRESHOLD, SAMPLE_WEIGHT_PENALTY, EXCLUDE_FEATURES,
     )
 except ImportError:
     TRAIN_N_JOBS = -1
@@ -45,6 +45,7 @@ except ImportError:
     LGBM_NUM_LEAVES = 15;   LGBM_SUBSAMPLE = 0.8;      LGBM_COLSAMPLE = 0.8
     LGBM_BT_EARLY_STOPPING = 20
     SAMPLE_WEIGHT_DROP_THRESHOLD = -0.05; SAMPLE_WEIGHT_PENALTY = 2.0
+    EXCLUDE_FEATURES = ["ex_factor"]
 
 
 def load_watchlist_detailed() -> dict:
@@ -148,7 +149,7 @@ def run_backtest(backtest_date_str):
     ret_cols = ["next_ret_1", "next_ret_2", "next_ret_3"]
     ignore_cols = ["stock_id", "date"] + label_cols + ret_cols
     numeric_cols = df.select_dtypes(include=[np.number, bool]).columns
-    feature_cols = [c for c in numeric_cols if c not in ignore_cols]
+    feature_cols = [c for c in numeric_cols if c not in ignore_cols and c not in EXCLUDE_FEATURES]
 
     # ── 時光機 log 重建：暫存 point-in-time 模型與特徵清單，稍後交給 inference 產生同格式 log ──
     recon_dir = tempfile.mkdtemp(prefix="backtest_recon_")

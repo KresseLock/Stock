@@ -404,6 +404,17 @@ def main():
     
     df_base["date"] = pd.to_datetime(df_base["date"])
 
+    # 與 feature_engineering 一致：啟用還原除權息時，技術指標改以還原價計算
+    try:
+        from config import ADJUST_EX_RIGHTS
+    except ImportError:
+        ADJUST_EX_RIGHTS = False
+    if ADJUST_EX_RIGHTS and "ex_factor" in df_base.columns:
+        df_base = df_base.sort_values(["stock_id", "date"])
+        _cum = df_base.groupby("stock_id")["ex_factor"].cumprod()
+        for _c in ("open", "high", "low", "close"):
+            df_base[_c] = df_base[_c] / _cum
+
     # ── 偵測是否啟用歷史樣本外 (OOS) 防洩漏保護 ─────────────────
     try:
         import config as _cfg
